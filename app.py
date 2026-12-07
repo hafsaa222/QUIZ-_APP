@@ -3,18 +3,14 @@ import re
 import time
 
 import streamlit as st
-from groq import Groq, AuthenticationError, RateLimitError
+from groq import AuthenticationError, BadRequestError, Groq, NotFoundError, RateLimitError
 from pypdf import PdfReader
 
 # ---------------------------------------------------------------- page setup
 st.set_page_config(page_title="PDF Quiz Generator", page_icon="📝", layout="centered")
 
-# Groq's free tier has a tokens-per-minute limit, so keep the input modest.
-MAX_CHARS = 20_000
-MODELS = [
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
-]
+MODEL = "openai/gpt-oss-120b"
+MAX_CHARS = 20_000  # Groq free tier has a tokens-per-minute limit
 
 
 # ------------------------------------------------------------------- helpers
@@ -39,9 +35,15 @@ def extract_text(uploaded_file) -> str:
 
 def parse_quiz_json(raw: str):
     """Return the list of questions from the model's JSON reply."""
-    raw = raw.strip()
+    raw = (raw or "").strip()
     raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
-    data = json.loads(raw)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        start, end = raw.find("{"), raw.rfind("}")
+        if start == -1 or end == -1:
+            raise ValueError("The model did not return a valid quiz.")
+        data = json.loads(raw[start : end + 1])
     if isinstance(data, dict):
         data = data.get("questions", [])
     if not isinstance(data, list):
@@ -76,7 +78,7 @@ def validate_quiz(items):
     return clean
 
 
-def generate_quiz(text, num_questions, difficulty, api_key, model):
+def generate_quiz(text, num_questions, difficulty, api_key):
     client = Groq(api_key=api_key)
 
     system = (
@@ -109,16 +111,25 @@ DOCUMENT:
 {text[:MAX_CHARS]}
 \"\"\""""
 
-    response = client.chat.completions.create(
-        model=model,
+    kwargs = dict(
+        model=MODEL,
         messages=[
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
         temperature=0.4,
-        max_tokens=4000,
+        max_tokens=8000,
         response_format={"type": "json_object"},
+        extra_body={"reasoning_effort": "low"},
     )
+
+    try:
+        response = client.chat.completions.create(**kwargs)
+    except BadRequestError:
+        # If JSON mode is rejected, retry without it (we parse the JSON ourselves).
+        kwargs.pop("response_format")
+        response = client.chat.completions.create(**kwargs)
+
     reply = response.choices[0].message.content
     return validate_quiz(parse_quiz_json(reply))
 
@@ -137,7 +148,7 @@ with st.sidebar:
         st.success("API key loaded from secrets.")
     else:
         api_key = st.text_input("Groq API key", type="password")
-    model = st.selectbox("Model", MODELS)
+    st.caption(f"Model: {MODEL}")
     num_questions = st.slider("Number of questions", 3, 20, 8)
     difficulty = st.select_slider("Difficulty", ["easy", "medium", "hard"], value="medium")
 
@@ -164,12 +175,14 @@ if pdf and st.button("Generate quiz", type="primary", use_container_width=True):
                     st.info(f"Long document: only the first {MAX_CHARS:,} characters are used.")
                 with st.spinner("Writing your quiz..."):
                     st.session_state.quiz = generate_quiz(
-                        text, num_questions, difficulty, api_key, model
+                        text, num_questions, difficulty, api_key
                     )
                 st.session_state.quiz_id = int(time.time())
                 st.session_state.submitted = False
         except AuthenticationError:
             st.error("Invalid Groq API key.")
+        except NotFoundError:
+            st.error(f"Model '{MODEL}' not found. Check console.groq.com/docs/models for the current name.")
         except RateLimitError:
             st.error("Groq rate limit reached. Wait a minute, or try fewer questions / a shorter PDF.")
         except Exception as e:
